@@ -110,6 +110,43 @@ export function codeFenceRanges(text: string): TextRange[] {
 }
 
 /**
+ * `%%comments%%`, including their delimiters. A `%%` in frontmatter or code (such as a
+ * `%%time` cell magic) is not a delimiter, and an unclosed one starts no comment.
+ */
+export function commentRanges(text: string): TextRange[] {
+	const fm = frontmatterRange(text);
+	const code = [...codeFenceRanges(text), ...regexRanges(text, /(`+)[^`\n]+\1/g)];
+	const out: TextRange[] = [];
+	let open: number | null = null;
+	let i = text.indexOf('%%', fm ? fm.to : 0);
+	while (i !== -1) {
+		const at = i;
+		const inCode = code.some((r) => at >= r.from && at < r.to);
+		if (!inCode) {
+			if (open === null) open = at;
+			else {
+				out.push({ from: open, to: at + 2 });
+				open = null;
+			}
+		}
+		i = text.indexOf('%%', at + 2);
+	}
+	return out;
+}
+
+/** Offset of the first DO NOT EDIT heading outside frontmatter and code, or null. */
+export function doNotEditStart(text: string): number | null {
+	const fm = frontmatterRange(text);
+	const fences = codeFenceRanges(text);
+	for (const span of lineSpans(text)) {
+		if (fm && span.start < fm.to) continue;
+		if (!DO_NOT_EDIT_HEADING.test(span.line)) continue;
+		if (!fences.some((f) => span.start >= f.from && span.start < f.to)) return span.start;
+	}
+	return null;
+}
+
+/**
  * Inline syntax that must never change, inside otherwise checkable prose:
  * inline code, math, URLs, link and embed targets, HTML tags, footnote keys,
  * tags, block ids and `%%` comments.
@@ -118,7 +155,7 @@ export function inlineProtectedRanges(text: string): TextRange[] {
 	return [
 		...regexRanges(text, /(`+)[^`\n][\s\S]*?\1/g),
 		...mathSpans(text),
-		...regexRanges(text, /%%[\s\S]*?%%/g),
+		...commentRanges(text),
 		// [[target]] and ![[target]]: the whole link (its visible text is the target).
 		...regexRanges(text, /!?\[\[[^\]|\n]*\]\]/g),
 		// [[target|alias]]: only "[[target|" is protected; the alias is prose.
@@ -150,13 +187,12 @@ export function protectedRanges(text: string): TextRange[] {
 	const fences = codeFenceRanges(text);
 	ranges.push(...fences.map(early));
 	const inFence = (pos: number): boolean => fences.some((f) => pos >= f.from && pos < f.to);
+	const locked = doNotEditStart(text);
+	if (locked !== null) ranges.push(early({ from: locked, to: text.length }));
 	for (const span of lineSpans(text)) {
+		if (locked !== null && span.start >= locked) break;
 		if (fm && span.start < fm.to) continue;
 		if (inFence(span.start)) continue;
-		if (DO_NOT_EDIT_HEADING.test(span.line)) {
-			ranges.push(early({ from: span.start, to: text.length }));
-			break;
-		}
 		if (isJeLine(span.line)) ranges.push(early({ from: span.start, to: span.end }));
 	}
 	ranges.push(...inlineProtectedRanges(text));

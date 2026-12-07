@@ -1,4 +1,5 @@
 import { App, PluginSettingTab, SecretComponent, Setting } from 'obsidian';
+import { parseIgnored, type IgnoredMap } from './core/ignored';
 import { VARIANT_LABEL, type EnglishVariant } from './core/prompt';
 import type GramspellPlugin from './main';
 
@@ -45,8 +46,8 @@ export interface GramspellSettings {
 	colorJudgement: string;
 	colorFact: string;
 	colorForbidden: string;
-	/** Ignored-issue fingerprints per note path. */
-	ignored: Record<string, string[]>;
+	/** Fixes the author rejected, per note path. */
+	ignored: IgnoredMap;
 }
 
 export const DEFAULT_BLOCKED_DOMAINS = [
@@ -83,6 +84,18 @@ export const DEFAULT_SETTINGS: GramspellSettings = {
 	colorForbidden: '#9c36b5',
 	ignored: {},
 };
+
+/** Saved data over the defaults. Lists are copied, so edits never reach DEFAULT_SETTINGS. */
+export function mergeSettings(data: unknown): GramspellSettings {
+	const saved = (data ?? {}) as Partial<GramspellSettings>;
+	return {
+		...DEFAULT_SETTINGS,
+		...saved,
+		blockedDomains: [...(saved.blockedDomains ?? DEFAULT_SETTINGS.blockedDomains)],
+		forbiddenWords: [...(saved.forbiddenWords ?? [])],
+		ignored: parseIgnored(saved.ignored),
+	};
+}
 
 const MODELS: Record<string, string> = {
 	'claude-sonnet-5-5': 'Claude Sonnet 5.5 (default)',
@@ -236,7 +249,6 @@ export class GramspellSettingTab extends PluginSettingTab {
 			)
 			.addTextArea((t) => {
 				t.inputEl.rows = 6;
-				// eslint-disable-next-line obsidianmd/ui/sentence-case -- example list entries, not UI prose
 				t.setPlaceholder('utilize => use\nvery =>\nobviously');
 				t.setValue(s.forbiddenWords.join('\n')).onChange(async (value) => {
 					s.forbiddenWords = value

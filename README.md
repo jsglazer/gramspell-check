@@ -29,7 +29,21 @@ An Obsidian plugin that checks a note for spelling, grammar and factual errors w
 
 These are never checked or changed: frontmatter, code, math, URLs, link and embed targets (link aliases are checked), HTML tags, footnote keys, tags, block ids, `%%` comments, `JE: ` lines, and anything below a `DO NOT EDIT` heading.
 
-Long notes are split at headings and checked in parallel, and results appear as each part finishes.
+Long notes are split at headings and checked in parallel, and results appear as each part finishes. **Cancel** stops a check or scoring in progress and keeps the cards already found. A request that gets no answer within 10 minutes is given up.
+
+## Network use and privacy
+
+The plugin contacts only the Anthropic API (`api.anthropic.com`), with your own API key, and only when you run a check or press **Score** / **Rescore**. There is no telemetry.
+
+- **Sent with a check**: the note's text, the English variant, your whole dictionary, the forbidden words that have no fixed replacement, and the fixes you have ignored in that note. Fact checks with web search leave out the dictionary and forbidden words.
+- **Sent for scores**: the note's text, without virtual-outliner lines.
+- **Never sent as note text**: frontmatter, `%%` comments, and anything below a `DO NOT EDIT` heading.
+- **Sent, although never changed**: code, math, links, tags and `JE: ` lines, because Claude needs them to read the text around them.
+- **Web search is on by default for fact checks.** Claude writes search queries based on your note, and Anthropic's search provider runs them. Turn off **Verify facts with web search** to stop this.
+- **Cancel** stops waiting for an answer, but Obsidian can't recall a request that was already sent, so it may still be processed and billed.
+- **Stored in `data.json`**: your settings and, for each note, the text of the fixes you ignored. These entries follow the note when it is renamed and are removed when it is deleted in Obsidian.
+
+Claude's explanations are shown as plain text, so a web page can't use them to load remote images.
 
 ## Settings
 
@@ -50,11 +64,12 @@ Long notes are split at headings and checked in parallel, and results appear as 
 ```bash
 npm install
 npm test        # Vitest, headless core tests
+npm run coverage
 npm run lint
 npm run build   # typecheck + esbuild → main.js
 ```
 
-Pure logic lives in `src/core/` and imports nothing from `obsidian` or the Anthropic SDK. That covers protected regions, quote anchoring, narrowing fixes to their minimal change, edit planning, word diffs, chunking, response parsing, prompts, the dictionary, scores and the stamp format. All network calls go through Obsidian's `requestUrl`. The only use of Obsidian internals is `editor.cm`, in `src/cm-marks.ts`.
+Pure logic lives in `src/core/` and imports nothing from `obsidian` or the Anthropic SDK. That covers protected regions, quote anchoring, narrowing fixes to their minimal change, edit planning, word diffs, chunking, response parsing, prompts, the dictionary, scores and the stamp format. `src/controller.ts` runs checks, scoring, cancelling and stamping, with Obsidian injected so it can be tested. All network calls go through Obsidian's `requestUrl`. The only use of Obsidian internals is `editor.cm`, in `src/cm-marks.ts`.
 
 ## License
 

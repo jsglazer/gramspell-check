@@ -1,17 +1,16 @@
 import {
-	Component,
 	debounce,
+	finishRenderMath,
 	ItemView,
-	MarkdownRenderer,
+	loadMathJax,
 	MarkdownView,
 	normalizePath,
 	Notice,
+	renderMath,
 	setIcon,
-	TFile,
 	type Editor,
 	type WorkspaceLeaf,
 } from 'obsidian';
-import { callClaude, type CallResult } from './claude';
 import {
 	editorScroller,
 	markIdAt,
@@ -21,82 +20,19 @@ import {
 	topVisibleOffset,
 	type MarkSpec,
 } from './cm-marks';
-import { cardAtNotePosition, type CardPos } from './core/sync';
-import { locateQuote } from './core/anchor';
-import { chunkNote } from './core/chunk';
+import { itemStatus, tickedIssues, type NoteCheck } from './controller';
+import { NoteAnchors } from './core/anchor';
+import { addToDictionary, flaggedWord } from './core/dictionary';
 import { wordDiff } from './core/diff';
-import {
-	addToDictionary,
-	filterByDictionary,
-	flaggedWord,
-	normWord,
-	parseDictionary,
-} from './core/dictionary';
 import { markRange, planFixes, type ResolvedEdit } from './core/edits';
-import { findForbidden, parseForbidden } from './core/forbidden';
-import { runPool } from './core/pool';
-import {
-	buildCheckMessage,
-	buildFactMessage,
-	buildScoresMessage,
-	CHECK_SYSTEM,
-	FACT_SYSTEM,
-	SCORES_SYSTEM,
-	type CheckOptions,
-} from './core/prompt';
-import { stripOutlineLines } from './core/outline';
-import { frontmatterRange } from './core/protect';
-import {
-	assignIds,
-	BAND_LABEL,
-	fingerprint,
-	formatStamp,
-	nothingOpen,
-	scoreBand,
-	sortByPosition,
-	type ItemStatus,
-} from './core/review-state';
-import {
-	checkSchema,
-	parseCheck,
-	parseFactAnswer,
-	parseScores,
-	SCORES_SCHEMA,
-	type CheckKey,
-} from './core/schema';
-import type { Issue, IssueKind, RawIssue, Scores } from './core/types';
+import { hasMath, mathParts } from './core/math';
+import { BAND_LABEL, scoreBand, sortByPosition, type ItemStatus } from './core/review-state';
+import { cardAtNotePosition, type CardPos } from './core/sync';
+import type { Issue, IssueKind, Scores } from './core/types';
 import type GramspellPlugin from './main';
 import { CHECK_MODE_LABEL, type CheckMode } from './settings';
 
 export const VIEW_TYPE_GRAMSPELL = 'gramspell-check-view';
-
-interface ItemState {
-	status: ItemStatus;
-	checked: boolean;
-	message: string | null;
-	/** The author's own replacement for the quote, overriding Claude's; null uses Claude's. */
-	custom: string | null;
-}
-
-/** Check state for one note, kept for the session so the pane survives note switches. */
-export interface NoteCheck {
-	path: string;
-	issues: Issue[];
-	items: Map<string, ItemState>;
-	scores: Scores | null;
-	scoresError: string | null;
-	scoring: boolean;
-	busy: boolean;
-	/** True once a check has run to completion. */
-	finished: boolean;
-	/** Checks that have run on this note this session (re-running one replaces only its own open cards). */
-	covered: Set<Exclude<CheckMode, 'all'>>;
-	done: number;
-	total: number;
-	errors: string[];
-	usage: string[];
-	stamped: string | null;
-}
 
 const KIND_TITLE: Record<IssueKind, string> = {
 	spelling: 'Spelling',
@@ -117,31 +53,10 @@ const KIND_LABEL: Record<IssueKind, string> = {
 
 const KIND_ORDER: IssueKind[] = ['spelling', 'grammar', 'judgement', 'fact', 'forbidden'];
 
-type SingleMode = Exclude<CheckMode, 'all'>;
-const SINGLE_MODES: SingleMode[] = ['spelling', 'grammar', 'judgement', 'facts'];
-
-/** Card kinds each check produces (forbidden words ride along with spelling). */
-const MODE_KINDS: Record<SingleMode, IssueKind[]> = {
-	spelling: ['spelling', 'forbidden'],
-	grammar: ['grammar'],
-	judgement: ['judgement'],
-	facts: ['fact'],
-};
-
-/** Request label prefix per check, for Token use. */
-const MODE_LABEL: Record<SingleMode, string> = {
-	spelling: 'Spelling',
-	grammar: 'Grammar',
-	judgement: 'Judgement',
-	facts: 'Facts',
-};
-
-/** Max requests in flight during one check. */
-const CONCURRENCY = 3;
-
 export class GramspellView extends ItemView {
 	private path: string | null = null;
-	private renderScope: Component | null = null;
+	/** Quote positions for the note text last drawn. */
+	private anchors: NoteAnchors | null = null;
 	private readonly rerenderSoon = debounce(() => this.render(), 800, true);
 	private body: HTMLElement | null = null;
 	private renderedPath: string | null = null;
@@ -189,12 +104,6 @@ export class GramspellView extends ItemView {
 		);
 		this.registerEvent(
 			this.app.vault.on('rename', (file, oldPath) => {
-				const check = this.plugin.checks.get(oldPath);
-				if (check) {
-					this.plugin.checks.delete(oldPath);
-					check.path = file.path;
-					this.plugin.checks.set(file.path, check);
-				}
 				if (this.path === oldPath) this.path = file.path;
 				this.render();
 			}),
@@ -254,8 +163,7 @@ export class GramspellView extends ItemView {
 		if (this.flashTimer !== null) window.clearTimeout(this.flashTimer);
 		if (this.editorFrame !== null) window.cancelAnimationFrame(this.editorFrame);
 		this.hover(null);
-		if (this.renderScope) this.removeChild(this.renderScope);
-		this.renderScope = null;
+		this.anchors = null;
 	}
 
 	/** Track the active Markdown note; ignore focus moving into side panes. */
@@ -278,300 +186,36 @@ export class GramspellView extends ItemView {
 		await this.runCheck();
 	}
 
-	// ---- note access -------------------------------------------------------
-
-	private file(path = this.path): TFile | null {
-		if (!path) return null;
-		const f = this.app.vault.getAbstractFileByPath(path);
-		return f instanceof TFile ? f : null;
+	shows(path: string): boolean {
+		return this.path === path;
 	}
 
+	// ---- note access -------------------------------------------------------
+
 	private markdownView(): MarkdownView | null {
-		for (const leaf of this.app.workspace.getLeavesOfType('markdown')) {
-			const v = leaf.view;
-			if (v instanceof MarkdownView && v.file?.path === this.path) return v;
-		}
-		return null;
+		return this.path ? this.plugin.markdownView(this.path) : null;
 	}
 
 	private editor(): Editor | null {
 		return this.markdownView()?.editor ?? null;
 	}
 
-	/** Live editor text when the note is open, else the file on disk. */
-	private async noteText(): Promise<string | null> {
-		const ed = this.editor();
-		if (ed) return ed.getValue();
-		const f = this.file();
-		return f ? this.app.vault.read(f) : null;
-	}
-
-	private apiKey(): string | null {
-		const id = this.plugin.settings.apiKeySecret;
-		if (!id) return null;
-		return this.app.secretStorage.getSecret(id);
-	}
-
 	private check(): NoteCheck | null {
-		return this.path ? (this.plugin.checks.get(this.path) ?? null) : null;
+		return this.path ? this.plugin.controller.get(this.path) : null;
 	}
 
-	private freshCheck(path: string): NoteCheck {
-		const c: NoteCheck = {
-			path,
-			issues: [],
-			items: new Map(),
-			scores: null,
-			scoresError: null,
-			scoring: false,
-			busy: false,
-			finished: false,
-			covered: new Set(),
-			done: 0,
-			total: 0,
-			errors: [],
-			usage: [],
-			stamped: null,
-		};
-		this.plugin.checks.set(path, c);
-		return c;
+	/** Quote positions in `text`, reused for as long as the text stays the same. */
+	private anchorsFor(text: string): NoteAnchors {
+		if (this.anchors?.text !== text) this.anchors = new NoteAnchors(text);
+		return this.anchors;
 	}
 
-	private async dictionary(): Promise<Set<string>> {
-		const f = this.file(normalizePath(this.plugin.settings.dictionaryPath));
-		return f ? parseDictionary(await this.app.vault.cachedRead(f)) : new Set();
-	}
-
-	/** Previously rejected fixes for this note, as "quote → replacement" lines for the prompt. */
-	private ignoredForPrompt(path: string): string[] {
-		return (this.plugin.settings.ignored[path] ?? []).map((fp) => {
-			const [, quote = '', replacement = ''] = fp.split('|');
-			return `"${quote}" → "${replacement}"`;
-		});
-	}
-
-	// ---- checking ----------------------------------------------------------
-
-	/** The single checks "All" runs, per the settings switches. */
-	private allModes(): SingleMode[] {
-		const s = this.plugin.settings;
-		const on: Record<SingleMode, boolean> = {
-			spelling: s.checkSpelling || parseForbidden(s.forbiddenWords).length > 0,
-			grammar: s.checkGrammar,
-			judgement: s.checkJudgement,
-			facts: s.checkFacts,
-		};
-		return SINGLE_MODES.filter((m) => on[m]);
-	}
-
-	private modesFor(mode: CheckMode): SingleMode[] {
-		return mode === 'all' ? this.allModes() : [mode];
-	}
-
-	/** Run the check picked in the dropdown (or `mode`). Cards from other checks are kept. */
-	async runCheck(mode: CheckMode = this.plugin.settings.checkMode): Promise<void> {
-		if (!this.path) return;
-		const path = this.path;
-		const prev = this.plugin.checks.get(path);
-		if (prev?.busy || prev?.scoring) return;
-		const s = this.plugin.settings;
-		const check = prev ?? this.freshCheck(path);
-		check.errors = [];
-		check.usage = [];
-		check.stamped = null;
-		const key = this.apiKey();
-		if (!key) {
-			check.errors.push(
-				'No API key found. Set the Anthropic API key secret in the plugin settings.',
-			);
-			this.render();
-			return;
-		}
-		const text = await this.noteText();
-		if (text === null) {
-			check.errors.push('The note could not be read.');
-			this.render();
-			return;
-		}
-		const modes = this.modesFor(mode);
-		if (modes.length === 0) {
-			check.errors.push('All checks are turned off in settings.');
-			this.render();
-			return;
-		}
-
-		// Re-running a check replaces its own open cards; handled cards and other checks' cards stay.
-		const clearKinds = new Set(modes.flatMap((m) => MODE_KINDS[m]));
-		const drop = check.issues.filter(
-			(i) => clearKinds.has(i.kind) && this.status(check, i.id) === 'open',
-		);
-		for (const i of drop) check.items.delete(i.id);
-		check.issues = check.issues.filter((i) => !drop.includes(i));
-
-		const forbidden = parseForbidden(s.forbiddenWords);
-		const askForbidden = forbidden.filter((f) => f.replacement === null).map((f) => f.term);
-		const dict = await this.dictionary();
-		const ignored = new Set(s.ignored[path] ?? []);
-		const chunks = chunkNote(text);
-		const partial = chunks.length > 1;
-		const shared = {
-			variant: s.variant,
-			dictionary: [...dict].sort(),
-			ignored: this.ignoredForPrompt(path),
-		};
-		const base = { apiKey: key, model: s.model, effort: s.effort };
-
-		const addIssues = (raw: RawIssue[]): void => {
-			const fresh = filterByDictionary(raw, dict).filter((i) => !ignored.has(fingerprint(i)));
-			for (const issue of assignIds(check.issues, fresh)) {
-				check.issues.push(issue);
-				check.items.set(issue.id, {
-					status: 'open',
-					// Judgement calls are opinions: the author ticks the ones they want.
-					checked: issue.kind !== 'judgement',
-					message: null,
-					custom: null,
-				});
-			}
-		};
-
-		/** Model keys for one check; spelling also carries the forbidden terms Claude must reword. */
-		const keysFor = (m: SingleMode): CheckKey[] => {
-			if (m === 'spelling') {
-				const wantSpelling = mode !== 'all' || s.checkSpelling;
-				return [
-					...(wantSpelling ? (['spelling'] as const) : []),
-					...(askForbidden.length ? (['forbidden'] as const) : []),
-				];
-			}
-			if (m === 'facts') return s.webSearch ? [] : ['facts'];
-			return [m];
-		};
-
-		// Forbidden terms with a fixed replacement are found locally, before any request.
-		if (modes.includes('spelling')) addIssues(findForbidden(text, forbidden));
-
-		const tasks: Array<() => Promise<void>> = [];
-		const label = (i: number): string => (partial ? ` (part ${i + 1}/${chunks.length})` : '');
-		chunks.forEach((chunk, i) => {
-			for (const m of modes) {
-				const keys = keysFor(m);
-				if (keys.length) {
-					const opts: CheckOptions = {
-						...shared,
-						spelling: keys.includes('spelling'),
-						grammar: keys.includes('grammar'),
-						judgement: keys.includes('judgement'),
-						facts: keys.includes('facts'),
-						forbidden: keys.includes('forbidden') ? askForbidden : [],
-					};
-					tasks.push(async () => {
-						const res = await callClaude({
-							...base,
-							system: CHECK_SYSTEM,
-							user: buildCheckMessage(chunk.text, partial, opts),
-							schema: checkSchema(keys),
-						});
-						this.recordUsage(check, `${MODE_LABEL[m]}${label(i)}`, res);
-						const parsed = parseCheck(res.text, keys);
-						if (!parsed.ok) throw new Error(`Claude's answer could not be read: ${parsed.error}`);
-						addIssues(parsed.value);
-					});
-				} else if (m === 'facts') {
-					tasks.push(async () => {
-						const res = await callClaude({
-							...base,
-							system: FACT_SYSTEM,
-							user: buildFactMessage(chunk.text, partial, shared),
-							schema: null,
-							webSearch: { maxUses: 5, blockedDomains: s.blockedDomains },
-						});
-						this.recordUsage(check, `Facts${label(i)}`, res);
-						const parsed = parseFactAnswer(res.text);
-						if (!parsed.ok)
-							throw new Error(`The fact-check answer could not be read: ${parsed.error}`);
-						addIssues(parsed.value);
-					});
-				}
-			}
-		});
-		check.busy = true;
-		check.finished = false;
-		check.done = 0;
-		check.total = tasks.length;
-		this.render();
-		await runPool(tasks, CONCURRENCY, (_i, result) => {
-			check.done++;
-			if (result.status === 'rejected') {
-				const reason: unknown = result.reason;
-				check.errors.push(reason instanceof Error ? reason.message : String(reason));
-			}
-			if (this.path === path) this.render();
-		});
-		check.busy = false;
-		check.finished = true;
-		if (chunks.length === 0) check.errors.push('The note has no text to check.');
-		else if (check.errors.length === 0) for (const m of modes) check.covered.add(m);
-		this.render();
-		await this.maybeAutoStamp(check);
-	}
-
-	private recordUsage(check: NoteCheck, what: string, res: CallResult): void {
-		check.usage.push(`${what}: ${res.usage}`);
-	}
-
-	/** Score the note body; errors are kept on the check, not thrown. */
-	private async score(check: NoteCheck, key: string, text: string): Promise<void> {
-		const s = this.plugin.settings;
-		const fm = frontmatterRange(text);
-		// Virtual-outliner entry lines (@, @@, … and @% comments) are structure, not prose: never score them.
-		const body = stripOutlineLines(fm ? text.slice(fm.to) : text);
-		check.scoring = true;
-		check.scoresError = null;
-		try {
-			if (body.trim() === '') throw new Error('There is no body text to score.');
-			const res = await callClaude({
-				apiKey: key,
-				model: s.model,
-				effort: s.effort,
-				system: SCORES_SYSTEM,
-				user: buildScoresMessage(body),
-				schema: SCORES_SCHEMA,
-			});
-			this.recordUsage(check, 'Scores', res);
-			const parsed = parseScores(res.text);
-			if (!parsed.ok) throw new Error(`The scores could not be read: ${parsed.error}`);
-			check.scores = parsed.value;
-		} catch (e) {
-			check.scoresError = e instanceof Error ? e.message : String(e);
-		} finally {
-			check.scoring = false;
-		}
-	}
-
-	/** Score (or rescore) the note — the only way scores are made; checks never score. */
-	private async rescore(): Promise<void> {
-		if (!this.path) return;
-		const check = this.check() ?? this.freshCheck(this.path);
-		if (check.busy || check.scoring) return;
-		const key = this.apiKey();
-		const text = await this.noteText();
-		if (!key || text === null) {
-			check.scoresError = key ? 'The note could not be read.' : 'No API key found.';
-			this.render();
-			return;
-		}
-		check.scoring = true;
-		this.render();
-		await this.score(check, key, text);
-		this.render();
+	/** Run the check picked in the dropdown. */
+	private async runCheck(): Promise<void> {
+		if (this.path) await this.plugin.controller.runCheck(this.path, this.plugin.settings.checkMode);
 	}
 
 	// ---- actions -----------------------------------------------------------
-
-	private status(check: NoteCheck, id: string): ItemStatus {
-		return check.items.get(id)?.status ?? 'open';
-	}
 
 	private applyToEditor(editor: Editor, edits: ResolvedEdit[]): void {
 		if (edits.length === 0) return;
@@ -592,61 +236,24 @@ export class GramspellView extends ItemView {
 			new Notice('Open the note in an editor to apply fixes.');
 			return;
 		}
-		const text = editor.getValue();
-		const ticked = this.ordered(
-			check.issues.filter((i) => {
-				const st = check.items.get(i.id);
-				return st?.status === 'open' && st.checked && !this.hidden.has(i.kind);
-			}),
-			text,
-		);
+		const anchors = this.anchorsFor(editor.getValue());
+		const ticked = this.ordered(tickedIssues(check, this.hidden), anchors);
 		if (ticked.length === 0) {
 			new Notice('Nothing is ticked.');
 			return;
 		}
 		const plan = planFixes(
-			text,
+			anchors,
 			ticked.map((i) => this.effective(check, i)),
 		);
 		this.applyToEditor(editor, plan.edits);
-		for (const id of plan.applied) {
-			const st = check.items.get(id);
-			if (st) {
-				st.status = 'applied';
-				st.checked = false;
-				st.message = null;
-			}
-		}
-		for (const r of plan.rejected) {
-			const st = check.items.get(r.id);
-			if (st) {
-				st.checked = false;
-				st.message = `Not applied: ${r.reason}`;
-			}
-		}
 		const n = plan.applied.length;
 		new Notice(
 			`Applied ${n} fix${n === 1 ? '' : 'es'}` +
 				(plan.rejected.length ? `, ${plan.rejected.length} not applied` : '') +
 				'.',
 		);
-		this.render();
-		await this.maybeAutoStamp(check);
-	}
-
-	private async ignore(issue: Issue): Promise<void> {
-		const check = this.check();
-		const st = check?.items.get(issue.id);
-		if (!check || !st) return;
-		st.status = 'ignored';
-		st.checked = false;
-		const list = this.plugin.settings.ignored[check.path] ?? [];
-		const fp = fingerprint(issue);
-		if (!list.includes(fp)) list.push(fp);
-		this.plugin.settings.ignored[check.path] = list;
-		await this.plugin.saveSettings();
-		this.render();
-		await this.maybeAutoStamp(check);
+		await this.plugin.controller.settle(check, plan);
 	}
 
 	private async addWord(issue: Issue): Promise<void> {
@@ -656,7 +263,7 @@ export class GramspellView extends ItemView {
 		if (!word) return;
 		const path = normalizePath(this.plugin.settings.dictionaryPath);
 		try {
-			const existing = this.file(path);
+			const existing = this.plugin.file(path);
 			if (existing) {
 				await this.app.vault.process(existing, (t) => addToDictionary(t, word));
 			} else {
@@ -669,48 +276,8 @@ export class GramspellView extends ItemView {
 			new Notice(`Could not update the dictionary: ${e instanceof Error ? e.message : String(e)}`);
 			return;
 		}
-		// Every open spelling card for this word goes away.
-		const n = normWord(word);
-		for (const i of check.issues) {
-			if (i.kind !== 'spelling' || normWord(flaggedWord(i)) !== n) continue;
-			const st = check.items.get(i.id);
-			if (st?.status === 'open') {
-				st.status = 'ignored';
-				st.checked = false;
-			}
-		}
 		new Notice(`Added "${word}" to the dictionary.`);
-		this.render();
-		await this.maybeAutoStamp(check);
-	}
-
-	private async maybeAutoStamp(check: NoteCheck): Promise<void> {
-		if (
-			this.plugin.settings.autoStamp &&
-			check.finished &&
-			!check.busy &&
-			// Only once every check "All" runs has been done on this note.
-			this.allModes().every((m) => check.covered.has(m)) &&
-			!check.stamped &&
-			check.errors.length === 0 &&
-			nothingOpen(check.issues, (id) => this.status(check, id))
-		)
-			await this.stamp(check);
-	}
-
-	private async stamp(check: NoteCheck): Promise<void> {
-		const f = this.file(check.path);
-		if (!f) return;
-		// Flush unsaved editor changes so the frontmatter write can't race them.
-		const mv = this.markdownView();
-		if (mv) await mv.save();
-		const value = formatStamp(new Date());
-		await this.app.fileManager.processFrontMatter(f, (fm: Record<string, unknown>) => {
-			fm.gramcheck = value;
-		});
-		check.stamped = value;
-		new Notice(`Stamped gramcheck: ${value}`);
-		this.render();
+		await this.plugin.controller.dismissWord(check, word);
 	}
 
 	private jumpTo(issue: Issue): void {
@@ -719,7 +286,7 @@ export class GramspellView extends ItemView {
 			new Notice('Open the note in an editor to jump to the text.');
 			return;
 		}
-		const loc = locateQuote(mv.editor.getValue(), issue.quote);
+		const loc = this.anchorsFor(mv.editor.getValue()).locate(issue.quote);
 		if (loc.status !== 'unique') {
 			new Notice(
 				loc.status === 'none'
@@ -736,7 +303,6 @@ export class GramspellView extends ItemView {
 		this.flash(issue.id);
 	}
 
-	/** Outline an issue's mark in the note (null clears). */
 	/**
 	 * Highlight one issue on both sides (outline on its mark in the note, accent on
 	 * its card), or clear with null. Hover is transient: whatever set it clears it.
@@ -804,27 +370,26 @@ export class GramspellView extends ItemView {
 		this.flash(id);
 	}
 
-	/** Issues sorted by position in `text`; unplaceable ones last. */
-	private ordered(issues: Issue[], text: string | null): Issue[] {
+	/** Issues sorted by position in the note; unplaceable ones last. */
+	private ordered(issues: Issue[], anchors: NoteAnchors | null): Issue[] {
 		return sortByPosition(issues, (i) => {
-			if (text === null) return null;
-			const loc = locateQuote(text, i.quote);
-			return loc.status === 'unique' ? loc.range.from : null;
+			const loc = anchors?.locate(i.quote);
+			return loc?.status === 'unique' ? loc.range.from : null;
 		});
 	}
 
 	/** Push inline marks for the open, visible issues into the note's editor. */
-	private updateMarks(check: NoteCheck | null, text: string | null): void {
+	private updateMarks(check: NoteCheck | null, anchors: NoteAnchors | null): void {
 		const editor = this.editor();
 		if (!editor) return;
-		if (!check || text === null) {
+		if (!check || !anchors) {
 			setIssueMarks(editor, []);
 			return;
 		}
 		const marks: MarkSpec[] = [];
 		for (const issue of check.issues) {
-			if (this.status(check, issue.id) !== 'open' || this.hidden.has(issue.kind)) continue;
-			const r = markRange(text, this.effective(check, issue));
+			if (itemStatus(check, issue.id) !== 'open' || this.hidden.has(issue.kind)) continue;
+			const r = markRange(anchors, this.effective(check, issue));
 			if (r) marks.push({ id: issue.id, kind: issue.kind, from: r.from, to: r.to });
 		}
 		setIssueMarks(editor, marks);
@@ -881,16 +446,20 @@ export class GramspellView extends ItemView {
 
 	// ---- rendering ---------------------------------------------------------
 
-	private md(el: HTMLElement, markdown: string): void {
-		if (!this.renderScope) return;
-		this.pending.push(
-			MarkdownRenderer.render(this.app, markdown, el, this.path ?? '', this.renderScope),
-		);
+	/**
+	 * Show model-written text with its formulas typeset. Everything else stays plain text: rendering
+	 * it as Markdown would load any remote image a web page talked the model into adding.
+	 */
+	private async renderMathText(el: HTMLElement, src: string): Promise<void> {
+		await loadMathJax();
+		for (const part of mathParts(src)) {
+			if (part.type === 'text') el.appendText(part.text);
+			else el.appendChild(renderMath(part.text, part.type === 'block'));
+		}
+		await finishRenderMath();
 	}
 
 	render(): void {
-		if (this.renderScope) this.removeChild(this.renderScope);
-		this.renderScope = this.addChild(new Component());
 		const scroller = this.contentEl;
 		const samePath = this.renderedPath === this.path;
 		const prevTop = samePath ? scroller.scrollTop : 0;
@@ -912,10 +481,11 @@ export class GramspellView extends ItemView {
 		scroller.addClass('gramspell-scroller');
 		const root = scroller.createDiv({ cls: 'gramspell' });
 		this.body = root;
-		// Hold the old height until the async Markdown has rendered, so the scroll position survives.
+		// Hold the old height until the formulas have rendered, so the scroll position survives.
 		if (prevHeight > 0) root.setCssProps({ '--gramspell-hold-height': `${prevHeight}px` });
 		const text = this.editor()?.getValue() ?? null;
-		this.build(root, text);
+		const anchors = text === null ? null : this.anchorsFor(text);
+		this.build(root, anchors);
 		if (typing?.id) {
 			const box = root.querySelector<HTMLTextAreaElement>(
 				`.gramspell-own-input[data-id="${CSS.escape(typing.id)}"]`,
@@ -925,7 +495,7 @@ export class GramspellView extends ItemView {
 				box.setSelectionRange(typing.start, typing.end);
 			}
 		}
-		this.updateMarks(this.check(), text);
+		this.updateMarks(this.check(), anchors);
 		// Restoring the panel's own scroll position must not move the note.
 		this.ignorePanelUntil = Date.now() + 300;
 		scroller.scrollTop = prevTop;
@@ -939,7 +509,7 @@ export class GramspellView extends ItemView {
 		});
 	}
 
-	private build(root: HTMLElement, text: string | null): void {
+	private build(root: HTMLElement, anchors: NoteAnchors | null): void {
 		if (!this.path) {
 			root.createDiv({
 				cls: 'gramspell-empty',
@@ -968,17 +538,26 @@ export class GramspellView extends ItemView {
 			void this.plugin.saveSettings();
 			this.render();
 		});
-		const ran = this.modesFor(s.checkMode);
+		const ran = this.plugin.controller.modesFor(s.checkMode);
 		const runBtn = run.createEl('button', {
 			cls: 'mod-cta',
 			text: check?.busy
-				? `Checking ${check.done}/${check.total}…`
+				? check.total
+					? `Checking ${check.done}/${check.total}…`
+					: 'Checking…'
 				: ran.length && ran.every((m) => check?.covered.has(m))
 					? 'Check again'
 					: 'Check',
 		});
 		runBtn.disabled = busy;
 		runBtn.addEventListener('click', () => void this.runCheck());
+		if (check && busy) {
+			const cancel = run.createEl('button', {
+				text: 'Cancel',
+				attr: { title: 'Stop waiting for Claude. Requests already sent may still be billed.' },
+			});
+			cancel.addEventListener('click', () => this.plugin.controller.cancel(check.path));
+		}
 
 		// No check run yet (a check may exist only to hold on-demand scores or a start-up error).
 		if (!check || (!check.finished && !check.busy)) {
@@ -997,7 +576,7 @@ export class GramspellView extends ItemView {
 		}
 		for (const err of check.errors) root.createDiv({ cls: 'gramspell-error', text: err });
 
-		const status = (id: string): ItemStatus => this.status(check, id);
+		const status = (id: string): ItemStatus => itemStatus(check, id);
 		const open = check.issues.filter((i) => status(i.id) === 'open');
 
 		// Filter chips with open counts per kind.
@@ -1017,10 +596,9 @@ export class GramspellView extends ItemView {
 		}
 
 		const anchorNote = (issue: Issue): string | null => {
-			if (text === null) return null;
-			const loc = locateQuote(text, issue.quote);
-			if (loc.status === 'none') return 'changed — check again';
-			if (loc.status === 'multiple') return 'appears more than once';
+			const loc = anchors?.locate(issue.quote);
+			if (loc?.status === 'none') return 'changed — check again';
+			if (loc?.status === 'multiple') return 'appears more than once';
 			return null;
 		};
 
@@ -1042,7 +620,7 @@ export class GramspellView extends ItemView {
 				this.render();
 			});
 			for (const issue of list)
-				this.renderCard(sec, issue, check, anchorNote(issue), text, showKind);
+				this.renderCard(sec, issue, check, anchorNote(issue), anchors, showKind);
 		};
 		const visible = open.filter((i) => !this.hidden.has(i.kind));
 		if (this.plugin.settings.groupByKind) {
@@ -1051,12 +629,12 @@ export class GramspellView extends ItemView {
 					KIND_TITLE[kind],
 					this.ordered(
 						visible.filter((i) => i.kind === kind),
-						text,
+						anchors,
 					),
 					false,
 				);
 		} else {
-			section('Issues', this.ordered(visible, text), true);
+			section('Issues', this.ordered(visible, anchors), true);
 		}
 
 		if (check.finished && open.length === 0 && check.errors.length === 0) {
@@ -1085,7 +663,7 @@ export class GramspellView extends ItemView {
 			stampRow.setText(`Stamped gramcheck: ${check.stamped}`);
 		} else if (check.finished && !check.busy) {
 			const b = stampRow.createEl('button', { text: 'Stamp gramcheck' });
-			b.addEventListener('click', () => void this.stamp(check));
+			b.addEventListener('click', () => void this.plugin.controller.stamp(check));
 		}
 		if (check.usage.length) {
 			const u = footer.createEl('details', { cls: 'gramspell-usage' });
@@ -1138,7 +716,9 @@ export class GramspellView extends ItemView {
 			text: check?.scoring ? 'Scoring…' : check?.scores ? 'Rescore' : 'Score',
 		});
 		btn.disabled = (check?.scoring ?? false) || (check?.busy ?? false);
-		btn.addEventListener('click', () => void this.rescore());
+		btn.addEventListener('click', () => {
+			if (this.path) void this.plugin.controller.rescore(this.path);
+		});
 		if (collapsed) return;
 		if (!check) {
 			strip.createDiv({
@@ -1187,10 +767,7 @@ export class GramspellView extends ItemView {
 		const check = this.check();
 		const btn = this.applyBtn;
 		if (!btn || !check) return;
-		const ticked = check.issues.filter((i) => {
-			const st = check.items.get(i.id);
-			return st?.status === 'open' && st.checked && !this.hidden.has(i.kind);
-		}).length;
+		const ticked = tickedIssues(check, this.hidden).length;
 		btn.setText(`Apply selected (${ticked})`);
 		btn.disabled = ticked === 0;
 	}
@@ -1199,12 +776,13 @@ export class GramspellView extends ItemView {
 		if (box) box.empty();
 		else box = parent.createDiv({ cls: 'gramspell-diff', attr: { title: 'Jump to this text' } });
 		box.removeClass('is-blocks');
-		// Quotes with math render as before/after Markdown so equations display.
-		const hasMath = /(^|[^\\])\$/.test(issue.quote);
-		if (hasMath) {
+		// Quotes with math show before and after in full, so equations display.
+		if (hasMath(issue.quote)) {
 			box.addClass('is-blocks');
-			this.md(box.createDiv({ cls: 'gramspell-before' }), issue.quote);
-			this.md(box.createDiv({ cls: 'gramspell-after' }), issue.replacement);
+			this.pending.push(
+				this.renderMathText(box.createDiv({ cls: 'gramspell-before' }), issue.quote),
+				this.renderMathText(box.createDiv({ cls: 'gramspell-after' }), issue.replacement),
+			);
 			return box;
 		}
 		for (const part of wordDiff(issue.quote, issue.replacement)) {
@@ -1220,7 +798,7 @@ export class GramspellView extends ItemView {
 		issue: Issue,
 		check: NoteCheck,
 		anchor: string | null,
-		text: string | null,
+		anchors: NoteAnchors | null,
 		showKind: boolean,
 	): void {
 		const st = check.items.get(issue.id);
@@ -1230,7 +808,7 @@ export class GramspellView extends ItemView {
 			attr: { 'data-id': issue.id },
 		});
 		// Where the card's text sits in the note, for keeping the panel and note aligned.
-		const range = text === null ? null : markRange(text, issue);
+		const range = anchors && markRange(anchors, issue);
 		if (range) {
 			card.setAttr('data-from', String(range.from));
 			card.setAttr('data-to', String(range.to));
@@ -1262,7 +840,7 @@ export class GramspellView extends ItemView {
 		if (anchor) head.createSpan({ cls: 'gramspell-tag is-warn', text: anchor });
 
 		const diffBox = this.renderDiff(card, this.effective(check, issue));
-		if (issue.explanation) this.md(card.createDiv({ cls: 'gramspell-explain' }), issue.explanation);
+		if (issue.explanation) card.createDiv({ cls: 'gramspell-explain', text: issue.explanation });
 		if (issue.kind === 'fact' && issue.sourceUrl) {
 			const src = card.createDiv({ cls: 'gramspell-source' });
 			src.appendText('Source: ');
@@ -1330,7 +908,7 @@ export class GramspellView extends ItemView {
 
 		const actions = card.createDiv({ cls: 'gramspell-actions' });
 		const ignoreBtn = actions.createEl('button', { text: 'Ignore' });
-		ignoreBtn.addEventListener('click', () => void this.ignore(issue));
+		ignoreBtn.addEventListener('click', () => void this.plugin.controller.ignore(check, issue));
 		if (issue.kind === 'spelling') {
 			const word = flaggedWord(issue);
 			if (word) {

@@ -22,7 +22,7 @@ function findAll(haystack: string, needle: string): number[] {
 	return hits;
 }
 
-interface Collapsed {
+export interface Collapsed {
 	text: string;
 	/** origStart[k] = index in the original text of collapsed char k. */
 	origStart: number[];
@@ -55,9 +55,14 @@ export function collapseWhitespace(src: string): Collapsed {
 
 /**
  * Locate `quote` in `text`. Exact matching first; if there is no exact match, a
- * whitespace-collapsed match is accepted only when it is unique.
+ * whitespace-collapsed match is accepted only when it is unique. `collapsed`
+ * supplies the collapsed text, so callers with many quotes build it once.
  */
-export function locateQuote(text: string, quote: string): AnchorResult {
+export function locateQuote(
+	text: string,
+	quote: string,
+	collapsed: () => Collapsed = () => collapseWhitespace(text),
+): AnchorResult {
 	if (quote.length === 0) return { status: 'none' };
 	const exact = findAll(text, quote);
 	if (exact.length === 1) {
@@ -71,7 +76,7 @@ export function locateQuote(text: string, quote: string): AnchorResult {
 
 	const needle = collapseWhitespace(quote).text.trim();
 	if (needle.length === 0) return { status: 'none' };
-	const hay = collapseWhitespace(text);
+	const hay = collapsed();
 	const hits = findAll(hay.text, needle);
 	if (hits.length === 0) return { status: 'none' };
 	if (hits.length > 1) return { status: 'multiple', count: hits.length };
@@ -79,4 +84,21 @@ export function locateQuote(text: string, quote: string): AnchorResult {
 	const from = hay.origStart[k];
 	const to = hay.origEnd[k + needle.length - 1];
 	return { status: 'unique', range: { from, to }, fuzzy: true };
+}
+
+/** Locates quotes in one version of a note, searching at most once per distinct quote. */
+export class NoteAnchors {
+	private readonly found = new Map<string, AnchorResult>();
+	private collapsed: Collapsed | null = null;
+
+	constructor(readonly text: string) {}
+
+	locate(quote: string): AnchorResult {
+		let res = this.found.get(quote);
+		if (!res) {
+			res = locateQuote(this.text, quote, () => (this.collapsed ??= collapseWhitespace(this.text)));
+			this.found.set(quote, res);
+		}
+		return res;
+	}
 }

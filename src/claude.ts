@@ -14,6 +14,12 @@ const FALLBACK_MODELS = new Set([
 /** How many times a paused server-tool turn (web search) is resumed. */
 const MAX_CONTINUATIONS = 4;
 
+/**
+ * Longest one turn may take, SDK retries included. requestUrl returns only when the whole
+ * answer is ready, so this has to cover a full-length answer with web searches.
+ */
+export const TURN_TIMEOUT_MS = 10 * 60 * 1000;
+
 export interface CallResult {
 	text: string;
 	usage: string;
@@ -35,9 +41,15 @@ export interface CallOptions {
 	schema: Record<string, unknown> | null;
 	/** Enable the server-side web search tool (free-text answers only). */
 	webSearch?: WebSearchOptions;
+	/** Aborting rejects the call at once. */
+	signal?: AbortSignal;
 }
 
+const TIMED_OUT = 'Claude took too long to answer. Check your connection and try again.';
+
 function friendlyError(e: unknown): Error {
+	if (e instanceof Anthropic.APIUserAbortError) return new Error('The request was cancelled.');
+	if (e instanceof Anthropic.APIConnectionTimeoutError) return new Error(TIMED_OUT);
 	if (e instanceof Anthropic.AuthenticationError)
 		return new Error('The API key was rejected. Check the secret in settings.');
 	if (e instanceof Anthropic.PermissionDeniedError)
@@ -53,12 +65,40 @@ function friendlyError(e: unknown): Error {
 	return e instanceof Error ? e : new Error(String(e));
 }
 
+/**
+ * Run one turn with a signal that aborts when `outer` does or after TURN_TIMEOUT_MS.
+ * The SDK's own timeout applies per attempt and is retried, which could triple the wait.
+ */
+async function withDeadline<T>(
+	outer: AbortSignal | undefined,
+	run: (signal: AbortSignal) => Promise<T>,
+): Promise<T> {
+	const ctl = new AbortController();
+	const abort = (): void => ctl.abort();
+	if (outer?.aborted) throw new Anthropic.APIUserAbortError();
+	outer?.addEventListener('abort', abort, { once: true });
+	let timedOut = false;
+	const timer = window.setTimeout(() => {
+		timedOut = true;
+		abort();
+	}, TURN_TIMEOUT_MS);
+	try {
+		return await run(ctl.signal);
+	} catch (e) {
+		throw timedOut ? new Error(TIMED_OUT) : e;
+	} finally {
+		window.clearTimeout(timer);
+		outer?.removeEventListener('abort', abort);
+	}
+}
+
 /** One Claude call over Obsidian's requestUrl (no CORS limits on mobile). */
 export async function callClaude(opts: CallOptions): Promise<CallResult> {
 	const client = new Anthropic({
 		apiKey: opts.apiKey,
 		dangerouslyAllowBrowser: true,
 		fetch: makeRequestFetch(requestUrl),
+		timeout: TURN_TIMEOUT_MS,
 	});
 	const useFallback = FALLBACK_MODELS.has(opts.model);
 	const tools: Anthropic.Beta.BetaToolUnion[] = opts.webSearch
@@ -80,24 +120,29 @@ export async function callClaude(opts: CallOptions): Promise<CallResult> {
 	let searches = 0;
 	try {
 		for (let turn = 0; ; turn++) {
-			const message = await client.beta.messages
-				.stream({
-					model: opts.model,
-					max_tokens: 32000,
-					thinking: { type: 'adaptive' },
-					output_config: {
-						effort: opts.effort,
-						...(opts.schema ? { format: { type: 'json_schema', schema: opts.schema } } : {}),
-					},
-					cache_control: { type: 'ephemeral' },
-					system: [{ type: 'text', text: opts.system }],
-					messages,
-					...(tools.length ? { tools } : {}),
-					...(useFallback
-						? { betas: ['server-side-fallback-2026-07-01'], fallbacks: 'default' as const }
-						: {}),
-				})
-				.finalMessage();
+			const message = await withDeadline(opts.signal, (signal) =>
+				client.beta.messages
+					.stream(
+						{
+							model: opts.model,
+							max_tokens: 32000,
+							thinking: { type: 'adaptive' },
+							output_config: {
+								effort: opts.effort,
+								...(opts.schema ? { format: { type: 'json_schema', schema: opts.schema } } : {}),
+							},
+							cache_control: { type: 'ephemeral' },
+							system: [{ type: 'text', text: opts.system }],
+							messages,
+							...(tools.length ? { tools } : {}),
+							...(useFallback
+								? { betas: ['server-side-fallback-2026-07-01'], fallbacks: 'default' as const }
+								: {}),
+						},
+						{ signal },
+					)
+					.finalMessage(),
+			);
 
 			const u = message.usage;
 			cached += u.cache_read_input_tokens ?? 0;

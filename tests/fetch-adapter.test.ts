@@ -54,4 +54,20 @@ describe('makeRequestFetch', () => {
 		expect(res.status).toBe(204);
 		expect(new TextDecoder().decode(calls[0].body as ArrayBuffer)).toBe('hi');
 	});
+
+	it('rejects with an AbortError when the signal aborts during a hung request', async () => {
+		const ctl = new AbortController();
+		const res = makeRequestFetch(() => new Promise(() => {}))('https://example.test', {
+			signal: ctl.signal,
+		});
+		ctl.abort();
+		await expect(res).rejects.toMatchObject({ name: 'AbortError' });
+	});
+
+	it('sends nothing when the signal is already aborted', async () => {
+		const { fn, calls } = fakeRequest(200, '');
+		const res = makeRequestFetch(fn)('https://example.test', { signal: AbortSignal.abort() });
+		await expect(res).rejects.toMatchObject({ name: 'AbortError' });
+		expect(calls).toHaveLength(0);
+	});
 });

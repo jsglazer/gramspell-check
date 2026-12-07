@@ -1,4 +1,4 @@
-import { locateQuote } from './anchor';
+import { NoteAnchors } from './anchor';
 import { markSpan, minimalChange } from './diff';
 import { isProtected, overlaps, protectedRanges } from './protect';
 import type { Issue, TextRange } from './types';
@@ -33,11 +33,13 @@ export type Resolution =
 	{ ok: true; edit: ResolvedEdit; quoteRange: TextRange } | { ok: false; reason: string };
 
 /**
- * Locate a fix in `text` and narrow it to the smallest changed span inside its
+ * Locate a fix in the note and narrow it to the smallest changed span inside its
  * quote. Does not check protection or overlap.
  */
-export function resolveFix(text: string, fix: Fix): Resolution {
-	const loc = locateQuote(text, fix.quote);
+export function resolveFix(note: string | NoteAnchors, fix: Fix): Resolution {
+	const anchors = typeof note === 'string' ? new NoteAnchors(note) : note;
+	const { text } = anchors;
+	const loc = anchors.locate(fix.quote);
 	if (loc.status === 'none') return { ok: false, reason: 'The text is no longer in the note.' };
 	if (loc.status === 'multiple')
 		return { ok: false, reason: `The text appears ${loc.count} times in the note.` };
@@ -96,13 +98,15 @@ function clashes(a: TextRange, b: TextRange): boolean {
  * quote is missing or ambiguous, its changed span touches a protected region, or
  * it overlaps a fix accepted earlier in the list.
  */
-export function planFixes(text: string, fixes: Fix[]): EditPlan {
+export function planFixes(note: string | NoteAnchors, fixes: Fix[]): EditPlan {
+	const anchors = typeof note === 'string' ? new NoteAnchors(note) : note;
+	const { text } = anchors;
 	const guard = protectedRanges(text);
 	const accepted: ResolvedEdit[] = [];
 	const applied: string[] = [];
 	const rejected: Rejection[] = [];
 	for (const fix of fixes) {
-		const res = resolveFix(text, fix);
+		const res = resolveFix(anchors, fix);
 		if (!res.ok) {
 			rejected.push({ id: fix.id, reason: res.reason });
 			continue;
@@ -137,11 +141,13 @@ export function applyPlan(text: string, edits: ResolvedEdit[]): string {
 }
 
 /**
- * Where to draw an issue's inline mark in `text`: facts mark the whole quote;
+ * Where to draw an issue's inline mark in the note: facts mark the whole quote;
  * spelling and grammar mark the changed words. Null when it can't be placed.
  */
-export function markRange(text: string, issue: Issue): TextRange | null {
-	const res = resolveFix(text, issue);
+export function markRange(note: string | NoteAnchors, issue: Issue): TextRange | null {
+	const anchors = typeof note === 'string' ? new NoteAnchors(note) : note;
+	const { text } = anchors;
+	const res = resolveFix(anchors, issue);
 	if (!res.ok) return null;
 	if (issue.kind === 'fact') return res.quoteRange;
 	const q = res.quoteRange;

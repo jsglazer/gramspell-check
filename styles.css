@@ -283,6 +283,7 @@ body {
 .gramspell-after {
 	border-left: 3px solid;
 	padding-left: var(--size-4-2);
+	white-space: pre-wrap;
 }
 .gramspell-before {
 	border-color: var(--color-red);
@@ -292,11 +293,6 @@ body {
 .gramspell-after {
 	border-color: var(--color-green);
 	color: var(--color-green);
-}
-.gramspell-before p,
-.gramspell-after p,
-.gramspell-explain p {
-	margin: 0;
 }
 .gramspell-explain {
 	font-size: 0.9em;

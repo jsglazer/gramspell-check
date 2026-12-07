@@ -8,7 +8,6 @@ describe('runPool', () => {
 		const tasks = Array.from({ length: 7 }, (_, i) => async () => {
 			live++;
 			peak = Math.max(peak, live);
-			// eslint-disable-next-line obsidianmd/prefer-window-timers -- Node test environment has no window
 			await new Promise((r) => setTimeout(r, 5));
 			live--;
 			if (i === 3) throw new Error('boom');

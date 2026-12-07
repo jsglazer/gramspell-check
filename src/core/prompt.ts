@@ -17,6 +17,7 @@ Hard rules:
 - Never change Markdown syntax or anything inside: YAML frontmatter, code blocks or inline code, math ($...$ and $$...$$), URLs, link targets ([[target]] or (url)), embeds, HTML tags, footnote keys ([^1]), #tags, %%comments%%, block ids (^id), lines starting with "JE: ", or anything below a heading containing "DO NOT EDIT". Prose around them, and the visible alias text of links, may be corrected.
 - Abbreviations, symbols, variable names, citations and notation used deliberately in technical notes are not errors.
 - "quote" must be copied EXACTLY from the note text (same characters, punctuation, capitalisation and Markdown), must be long enough to occur only once in the note (include a few neighbouring words when the error is a short or common word), and must not span more than one paragraph.
+- %%%% marks a private comment that was removed before sending. Never include it in a quote, and read the text around it as continuous.
 - "replacement" is the corrected version of the whole quote: identical to the quote except for the correction.
 - Report each distinct error once. If the same error recurs, report each occurrence with its own unique quote.
 - Write every "explanation" as one short plain sentence addressed to the author.`;

@@ -1,5 +1,5 @@
-import { describe, expect, it } from 'vitest';
-import { locateQuote } from '../src/core/anchor';
+import { describe, expect, it, vi } from 'vitest';
+import { locateQuote, NoteAnchors } from '../src/core/anchor';
 import { applyPlan, planFixes } from '../src/core/edits';
 
 describe('locateQuote', () => {
@@ -49,5 +49,26 @@ describe('locateQuote', () => {
 				'a much longer intro line'.length - 'intro'.length,
 			);
 		}
+	});
+});
+
+describe('NoteAnchors', () => {
+	it('agrees with locateQuote and searches once per quote', () => {
+		const text = 'one  two three three';
+		const anchors = new NoteAnchors(text);
+		for (const q of ['one', 'one two', 'three', 'gone', 'lost', ''])
+			expect(anchors.locate(q)).toEqual(locateQuote(text, q));
+		expect(anchors.locate('gone')).toBe(anchors.locate('gone'));
+	});
+	it('collapses the note once however many quotes miss', () => {
+		const test = vi.spyOn(RegExp.prototype, 'test');
+		const anchors = new NoteAnchors('x'.repeat(1000));
+		anchors.locate('a');
+		expect(test.mock.calls.length).toBeGreaterThan(999);
+		test.mockClear();
+		anchors.locate('b');
+		const calls = test.mock.calls.length;
+		test.mockRestore();
+		expect(calls).toBeLessThan(10);
 	});
 });
