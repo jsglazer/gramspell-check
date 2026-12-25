@@ -73,6 +73,20 @@ describe('callClaude', () => {
 		await expect(callClaude(opts)).rejects.toThrow('Claude declined this request');
 	});
 
+	it('names the category of a refusal', async () => {
+		request.mockResolvedValueOnce(
+			answer('', 'refusal', {
+				stop_details: { type: 'refusal', category: 'bio', explanation: null },
+			}),
+		);
+		await expect(callClaude(opts)).rejects.toThrow('(category: bio)');
+	});
+
+	it('says "unspecified" when a refusal has no category', async () => {
+		request.mockResolvedValueOnce(answer('', 'refusal'));
+		await expect(callClaude(opts)).rejects.toThrow('(category: unspecified)');
+	});
+
 	it('reports a cut-off answer', async () => {
 		request.mockResolvedValueOnce(answer('{"a', 'max_tokens'));
 		await expect(callClaude(opts)).rejects.toThrow('cut off');

@@ -152,7 +152,8 @@ export async function callClaude(opts: CallOptions): Promise<CallResult> {
 			searches += u.server_tool_use?.web_search_requests ?? 0;
 
 			if (message.stop_reason === 'refusal') {
-				const category = message.stop_details?.category ?? 'unspecified';
+				const details = message.stop_details;
+				const category = (details?.type === 'refusal' ? details.category : null) ?? 'unspecified';
 				throw new Error(`Claude declined this request (category: ${category}).`);
 			}
 			if (message.stop_reason === 'max_tokens') {
